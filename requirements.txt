@@ -1,0 +1,5 @@
+flask
+instagrapi==2.1.2
+apscheduler
+gunicorn
+pytz
