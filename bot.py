@@ -5,9 +5,9 @@ from instagrapi.exceptions import LoginRequired, PleaseWaitFewMinutes, Challenge
 import pytz
 
 from config import (
-    SESSION_FILE, IST, ADMINS, WELCOME_MSGS, HELLO_MSGS, IGNORE_MSGS,
-    GC_RULES, LINK_MSGS, FIXED_MESSAGES,
-    load_settings, save_settings,
+    SESSION_FILE, IST, WELCOME_MSGS, HELLO_MSGS, IGNORE_MSGS,
+    LINK_MSGS, FIXED_MESSAGES,
+    load_settings, save_settings, get_admins, get_gc_ids, gc_rules_message,
 )
 from db import (
     init_db, should_welcome, mark_welcomed, bump,
@@ -24,7 +24,6 @@ class BotRuntime:
         self.cli = None
         self.running = False
         self.thread = None
-        self.gc_thread_id = None
         self.seen_dm = set()
         self.seen_gc = set()
         self.last_daily_reset = None
@@ -50,7 +49,6 @@ def _save_session(cli):
 
 def login(username: str, password: str, session_id):
     cli = Client()
-    # ban-safe pacing
     cli.delay_range = [2, 5]
     cli.request_timeout = 30
 
@@ -76,7 +74,7 @@ def login(username: str, password: str, session_id):
         return {"ok": False, "error": "session_id ya username+password do"}
 
     except ChallengeRequired:
-        return {"ok": False, "error": "challenge_required — phone pe ek baar verify karo, phir session_id use karo"}
+        return {"ok": False, "error": "challenge_required — phone pe verify karo, phir session_id use karo"}
     except PleaseWaitFewMinutes:
         return {"ok": False, "error": "rate limited — thodi der baad try karo"}
     except Exception as e:
@@ -106,7 +104,7 @@ def _send_dm(cli, user_id: str, text: str):
         cli.direct_send(text, [int(user_id)])
     except Exception as e:
         log.warning(f"DM send fail {user_id}: {e}")
-    time.sleep(random.uniform(1.5, 3.0))  # ban-safe gap
+    time.sleep(random.uniform(1.5, 3.0))
 
 def _send_gc(cli, thread_id: str, text: str):
     try:
@@ -126,6 +124,8 @@ def _process_dm(cli):
         return
 
     now = int(time.time())
+    admins = get_admins()
+    gc_ids = get_gc_ids()
 
     for th in threads:
         for m in th.messages:
@@ -133,7 +133,6 @@ def _process_dm(cli):
             if mid in runtime.seen_dm:
                 continue
             runtime.seen_dm.add(mid)
-
             if str(m.user_id) == str(cli.user_id):
                 continue
 
@@ -159,67 +158,85 @@ def _process_dm(cli):
             elif low == "ignore":
                 _send_dm(cli, uid, _pick(IGNORE_MSGS))
             elif low == "i'm new here":
-                _send_dm(cli, uid, GC_RULES)
+                _send_dm(cli, uid, gc_rules_message())
+
             elif low.startswith("/send_gc"):
-                if uname in ADMINS:
-                    payload = text[len("/send_gc"):].strip()
-                    if payload and runtime.gc_thread_id:
-                        _send_gc(cli, runtime.gc_thread_id, payload)
-                else:
+                if uname not in admins:
                     _send_dm(cli, uid, "admin only 👀")
+                    continue
+                rest = text[len("/send_gc"):].strip()
+                if not rest:
+                    continue
+                # /send_gc <gc_id> <text>  OR  /send_gc <text>
+                parts = rest.split(" ", 1)
+                if len(parts) == 2 and parts[0] in gc_ids:
+                    _send_gc(cli, parts[0], parts[1])
+                else:
+                    for gid in gc_ids:
+                        _send_gc(cli, gid, rest)
+
             elif low == "/status":
-                if uname in ADMINS:
+                if uname in admins:
                     s = get_stats()
                     _send_dm(
                         cli, uid,
                         f"📊 STATUS\nwelcome: {s['total_welcome']}\n"
                         f"messages: {s['total_message']}\n"
                         f"today: {s['total_user_today']}\n"
-                        f"all_users: {s['total_user_all']}"
+                        f"all_users: {s['total_user_all']}\n"
+                        f"gc_count: {len(gc_ids)}"
                     )
+
             elif low == "/total_admin":
-                _send_dm(cli, uid, "ADMINS -\n" + "\n".join("@" + a for a in ADMINS))
+                _send_dm(cli, uid, "ADMINS -\n" + "\n".join("@" + a for a in admins))
 
 
 def _process_gc(cli):
-    if not runtime.gc_thread_id:
-        return
-    try:
-        th = cli.direct_thread(runtime.gc_thread_id)
-    except Exception as e:
-        log.warning(f"gc fetch: {e}")
+    gc_ids = get_gc_ids()
+    if not gc_ids:
         return
 
     now = int(time.time())
+    rules_text = None
 
-    for m in th.messages:
-        mid = str(m.id)
-        if mid in runtime.seen_gc:
+    for gid in gc_ids:
+        try:
+            th = cli.direct_thread(gid)
+        except PleaseWaitFewMinutes:
             continue
-        runtime.seen_gc.add(mid)
-
-        if str(m.user_id) == str(cli.user_id):
-            continue
-
-        bump("total_message")
-        uid = _extract_uid(m)
-        uname = _extract_username(m)
-        if uid:
-            track_user(uid, now)
-
-        text = (m.text or "").strip()
-        low = text.lower()
-
-        if _is_gc_link(text):
-            _send_gc(cli, runtime.gc_thread_id, _pick(LINK_MSGS))
+        except Exception as e:
+            log.warning(f"gc fetch {gid}: {e}")
             continue
 
-        if low == "hello bot":
-            _send_gc(cli, runtime.gc_thread_id, _pick(HELLO_MSGS))
-        elif low == "ignore":
-            _send_gc(cli, runtime.gc_thread_id, _pick(IGNORE_MSGS))
-        elif low == "i'm new here":
-            _send_gc(cli, runtime.gc_thread_id, GC_RULES)
+        for m in th.messages:
+            mid = f"{gid}:{m.id}"
+            if mid in runtime.seen_gc:
+                continue
+            runtime.seen_gc.add(mid)
+            if str(m.user_id) == str(cli.user_id):
+                continue
+
+            bump("total_message")
+            uid = _extract_uid(m)
+            uname = _extract_username(m)
+            if uid:
+                track_user(uid, now)
+
+            text = (m.text or "").strip()
+            low = text.lower()
+
+            if _is_gc_link(text):
+                _send_gc(cli, gid, _pick(LINK_MSGS))
+                continue
+
+            if low == "hello bot":
+                _send_gc(cli, gid, _pick(HELLO_MSGS))
+            elif low == "ignore":
+                _send_gc(cli, gid, _pick(IGNORE_MSGS))
+            elif low == "i'm new here":
+                if rules_text is None:
+                    rules_text = gc_rules_message()
+                _send_gc(cli, gid, rules_text)
 
 
 def _scheduler_tick(cli):
@@ -235,8 +252,10 @@ def _scheduler_tick(cli):
         slot = f"{today} {hm}"
         if runtime.last_schedule_slot != slot:
             runtime.last_schedule_slot = slot
-            if runtime.gc_thread_id:
-                _send_gc(cli, runtime.gc_thread_id, _pick(FIXED_MESSAGES[hm]))
+            gc_ids = get_gc_ids()
+            msg = _pick(FIXED_MESSAGES[hm])
+            for gid in gc_ids:
+                _send_gc(cli, gid, msg)
 
 
 def _loop():
@@ -256,7 +275,6 @@ def _loop():
             continue
         except Exception as e:
             log.warning(f"loop err: {e}")
-        # ban-safe jittered poll (10–15s)
         time.sleep(random.uniform(10, 15))
 
 
@@ -265,8 +283,6 @@ def start_bot():
         return {"ok": True, "already": True}
     if not runtime.cli:
         return {"ok": False, "error": "not_logged_in"}
-    s = load_settings()
-    runtime.gc_thread_id = s.get("gc_thread_id")
     runtime.running = True
     runtime.status_text = "running"
     runtime.thread = threading.Thread(target=_loop, daemon=True)
@@ -277,12 +293,4 @@ def start_bot():
 def stop_bot():
     runtime.running = False
     runtime.status_text = "stopped"
-    return {"ok": True}
-
-
-def set_gc(thread_id: str):
-    s = load_settings()
-    s["gc_thread_id"] = thread_id
-    save_settings(s)
-    runtime.gc_thread_id = thread_id
     return {"ok": True}
