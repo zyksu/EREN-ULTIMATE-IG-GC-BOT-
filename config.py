@@ -10,7 +10,8 @@ SETTINGS_FILE = str(DATA_DIR / "settings.json")
 IST = "Asia/Kolkata"
 WELCOME_COOLDOWN = 24 * 60 * 60
 
-ADMINS = [
+# Default admins (dashboard se override ho sakta hai)
+DEFAULT_ADMINS = [
     "eren_hi_hu_mein",
     "your_cameraman_without_ca",
     "being_.mikki",
@@ -47,7 +48,7 @@ IGNORE_MSGS = [
     "ISSOKIE BBG KOI BAAT NHI 🫶",
 ]
 
-GC_RULES = (
+GC_RULES_HEADER = (
     "I'M NEW HERE STARBOY SOCIETY GC RULE\n\n"
     "1. DON'T SEND GC LINK\n"
     "2. RESPECT BOY'S & GIRLS\n"
@@ -57,12 +58,6 @@ GC_RULES = (
     "6. DON'T USE ABUSING WORDS TOO\n"
     "7. DON'T BULLY ANYONE FOR THEIR GENDER, COUNTRY, RELIGION, RACES\n"
     "8. FOLLOW ADMIN RULES OTHERWISE YOU'LL REMOVED FROM GC\n\n"
-    "ADMINS-\n"
-    "@eren_hi_hu_mein\n"
-    "@your_cameraman_without_ca\n"
-    "@being_.mikki\n"
-    "@froxify.ahh\n"
-    "@whoxkilled.me"
 )
 
 LINK_MSGS = [
@@ -70,6 +65,16 @@ LINK_MSGS = [
     "TERE BAAP KI BIWI CXD DUNGA 🤬",
     "UNSEND KR 10 B44P KI AUL4D 😤",
 ]
+
+
+def parse_list(val):
+    """Accepts list or comma/space separated string."""
+    if not val:
+        return []
+    if isinstance(val, list):
+        return [str(x).strip().lstrip("@") for x in val if str(x).strip()]
+    return [x.strip().lstrip("@") for x in str(val).replace("\n", ",").split(",") if x.strip()]
+
 
 def load_settings():
     p = pathlib.Path(SETTINGS_FILE)
@@ -80,5 +85,24 @@ def load_settings():
             return {}
     return {}
 
+
 def save_settings(d):
     pathlib.Path(SETTINGS_FILE).write_text(json.dumps(d, indent=2))
+
+
+def get_admins():
+    s = load_settings()
+    admins = parse_list(s.get("admins", ""))
+    if not admins:
+        admins = [a.lstrip("@") for a in DEFAULT_ADMINS]
+    return admins
+
+
+def get_gc_ids():
+    s = load_settings()
+    return parse_list(s.get("gc_thread_ids", ""))
+
+
+def gc_rules_message():
+    admins = get_admins()
+    return GC_RULES_HEADER + "ADMINS-\n" + "\n".join("@" + a for a in admins)
